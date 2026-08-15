@@ -62,16 +62,12 @@
   transform: rotate(180deg);
 }
 
-.menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 20;
+.menu,
+.submenu {
   display: flex;
   flex-direction: column;
   width: min(240px, calc(100vw - 32px));
   max-height: min(360px, calc(100vh - 96px));
-  overflow: hidden;
   padding: 4px;
   /* Surface tokens match the Menu primitive card (ui-primitives
    * Menu.module.css) so every dropdown reads as the same material. */
@@ -87,6 +83,38 @@
      styles/scrollbar.css for the rebinding contract). */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+.menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  overflow: visible;
+}
+
+/* Each root row keeps its side list mounted while the pointer crosses the
+ * card gap. The bridge makes the hover route from the row to its child
+ * survivable without a click. */
+.cellWrap {
+  position: relative;
+}
+
+.cellWrap::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: -10px;
+  bottom: 0;
+  width: 10px;
+}
+
+.submenu {
+  position: absolute;
+  bottom: -4px;
+  left: calc(100% + 10px);
+  z-index: 21;
+  overflow: hidden;
 }
 
 .status,
