@@ -51,14 +51,30 @@ function writeBuiltPackage(packageName: string, client: Record<string, unknown>)
 }
 
 /** Construct the node-half service and capture its plugin-bundle route. */
-function constructWithRoute(packageNames: string[]): { service: ClientModuleRegistry; route: WebRoute } {
+function constructWithRoute(
+  packageNames: string[],
+  recoverable: ReadonlySet<string> = new Set(),
+): {
+  service: ClientModuleRegistry
+  route: WebRoute
+  ctx: Context
+  entries: Array<{ options: { name: string; dshStartup?: { bundle: string; failurePolicy: 'recoverable' } }; fiber: object; disabled: boolean }>
+} {
   const ctx = new Context()
   ctx.baseUrl = pathToFileURL(root!).href + '/'
+  const entries = packageNames.map(packageName => ({
+    options: {
+      name: packageName,
+      ...(recoverable.has(packageName)
+        ? { dshStartup: { bundle: 'fixture-bundle', failurePolicy: 'recoverable' as const } }
+        : {}),
+    },
+    fiber: {},
+    disabled: false,
+  }))
   ctx.provide('loader', {
     *entries() {
-      for (const packageName of packageNames) {
-        yield { options: { name: packageName }, fiber: {}, disabled: false }
-      }
+      yield* entries
     },
   })
   let route: WebRoute | undefined
@@ -73,7 +89,7 @@ function constructWithRoute(packageNames: string[]): { service: ClientModuleRegi
   ctx.provide('webServer', webServer as WebServer)
   const service = new ClientModuleRegistry(ctx)
   if (route === undefined) throw new Error('client bundle route was not registered')
-  return { service, route }
+  return { service, route, ctx, entries }
 }
 
 /** Construct the node-half service over the enabled fixture entries. */
@@ -176,6 +192,28 @@ describe('client bundle activation', () => {
     mkdirSync(dirname(clientPath), { recursive: true })
     writeFileSync(clientPath, 'module.exports = {}\n')
     expect(construct([currentName]).graph().entries.map(entry => entry.id)).toEqual([currentName])
+  })
+
+  it('carries recoverable Host-row policy into the browser boot graph', () => {
+    const packageName = '@fixture/recoverable-client'
+    writeBuiltPackage(packageName, {})
+    expect(constructWithRoute([packageName], new Set([packageName])).service.graph().entries)
+      .toEqual([expect.objectContaining({ id: packageName, failurePolicy: 'recoverable' })])
+  })
+
+  it('removes recoverable policy when a required Host instance appears later', async () => {
+    const packageName = '@fixture/required-wins-client'
+    writeBuiltPackage(packageName, {})
+    const fixture = constructWithRoute([packageName], new Set([packageName]))
+    const required = { options: { name: packageName }, fiber: {}, disabled: false }
+    fixture.entries.push(required)
+
+    fixture.ctx.emit('internal/plugin', { entry: required } as never)
+    await new Promise<void>(resolve => queueMicrotask(resolve))
+
+    expect(fixture.service.graph().entries).toEqual([
+      expect.not.objectContaining({ failurePolicy: 'recoverable' }),
+    ])
   })
 
   it('groups missing bundles under one source-build instruction with a package/path list', () => {

@@ -29,7 +29,7 @@ dsh --help                          # the launcher's own help
 
 ## Profiles
 
-A profile directory holds a `package.json` (out-of-tree plugin dependencies plus the profile manifest `dsh.profile` with its ordered `bundles` list) and a `cordis.patch.yml` (the user's own patch layer).
+A profile directory holds a `package.json` (out-of-tree plugin dependencies plus the profile manifest `dsh.profile` with its ordered `bundles` list and optional `recoverableBundles` subset) and a `cordis.patch.yml` (the user's own patch layer). An explicit recoverable subset is authoritative; legacy profiles without it treat dependency-managed bundles as recoverable and installation-owned bundles as required. `dsh plugin add` records newly installed bundles as recoverable.
 
 The tree composes over an empty root:
 - each bundle's patch in `dsh.profile.bundles` order
@@ -37,6 +37,8 @@ The tree composes over an empty root:
 - then `--patch` overlays
 
 Bundles named in `dsh.profile.bundles` resolve from the dsh installation first (`@deepseek-ai/dsh-base`, `@deepseek-ai/dsh-web-app`, `@deepseek-ai/dsh-headless`), then from the profile's own `node_modules`, where pnpm installs out-of-tree plugins.
+
+Startup applies bundle layers transactionally in order. A required layer rejection aborts startup; a recoverable layer rejection restores the preceding tree, reports the fault on stderr, and continues. User and launcher overlays remain required.
 
 Use `--dump-default-config` and `--dump-config` to inspect the composed tree without booting it.
 

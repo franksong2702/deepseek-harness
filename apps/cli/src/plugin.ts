@@ -61,11 +61,14 @@ function reconcilePlugins(before: ProfileManifest, profileDir: string): void {
   const beforeDeps = new Set(Object.keys(before.dependencies ?? {}))
   const dependencies = Object.keys(after.dependencies ?? {})
   const plugins = after.dsh?.profile?.bundles ?? []
+  const recoverable = after.dsh?.profile?.recoverableBundles
+    ?? plugins.filter(packageName => after.dependencies?.[packageName] !== undefined)
   let changed = false
   for (const packageName of dependencies) {
     const isBundle = exportsPatch(packageName, profileDir)
     if (isBundle && !plugins.includes(packageName)) {
       plugins.push(packageName)
+      recoverable.push(packageName)
       changed = true
     } else if (!isBundle && !beforeDeps.has(packageName)) {
       process.stderr.write(
@@ -82,11 +85,16 @@ function reconcilePlugins(before: ProfileManifest, profileDir: string): void {
     const stillBundle = dependencySet.has(packageName) && exportsPatch(packageName, profileDir)
     if (wasDependency && !stillBundle) {
       plugins.splice(plugins.indexOf(packageName), 1)
+      const recoverableIndex = recoverable.indexOf(packageName)
+      if (recoverableIndex !== -1) recoverable.splice(recoverableIndex, 1)
       changed = true
     }
   }
   if (!changed) return
-  after.dsh = { ...after.dsh, profile: { ...after.dsh?.profile, bundles: plugins } }
+  after.dsh = {
+    ...after.dsh,
+    profile: { ...after.dsh?.profile, bundles: plugins, recoverableBundles: recoverable },
+  }
   writeProfileManifest(profileDir, after)
 }
 

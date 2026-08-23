@@ -33,6 +33,8 @@ interface WebBootEntry {
   immediately?: boolean
   /** Non-baseline module specifiers this row requests; omitted when it requests none. */
   external?: string[]
+  /** Profile-owned containment policy; absence means required. */
+  failurePolicy?: 'recoverable'
 }
 ```
 
@@ -50,7 +52,7 @@ interface WebBootGraph {
 }
 ```
 
-Each row's `rev` is the bundle's content hash and rides the URL as a cache-busting query; the graph `rev` hashes the composed rows, so any row change changes it. `immediately` marks the stage-one prefetch tier (fetch and execute during module-face boot, registration only); a lazy row is fetched on first import.
+Each row's `rev` is the bundle's content hash and rides the URL as a cache-busting query; the graph `rev` hashes the composed rows, so any row change changes it. `immediately` marks the stage-one prefetch tier (fetch and execute during module-face boot, registration only); a lazy row is fetched on first import. `failurePolicy: 'recoverable'` comes from profile-owned Host-row provenance and permits the browser kernel to contain that row's startup failure; an absent field remains required.
 
 ## The scan
 

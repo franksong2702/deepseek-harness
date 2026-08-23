@@ -18,6 +18,14 @@ import './base.css'
 /** Module transport hook replaced by jsdom tests. */
 export type BootSeams = Pick<ClientModuleCreateOptions, 'loadBundle'>
 
+/** One client plugin failure contained by a recoverable boot-graph row. */
+export interface ClientStartupFault {
+  /** Client package id. */
+  entry: string
+  /** Import, activation, or dependency-wait diagnostic. */
+  detail: string
+}
+
 /** Browser boot entry consumed by `apps/web`. */
 export class AppWebEntry {
   private readonly container: HTMLElement
@@ -26,6 +34,7 @@ export class AppWebEntry {
   private ctx: Context | undefined
   private modules!: ClientModuleSystem
   private manifest!: BootManifest
+  private readonly recoverableFaults: ClientStartupFault[] = []
 
   /**
    * Draw the boot page; {@link run} starts the loader.
@@ -85,6 +94,19 @@ export class AppWebEntry {
     this.page.dispose()
   }
 
+  /** Report client plugins that failed without aborting this boot.
+   * @returns the recoverable client failures recorded during this boot.
+   */
+  faults(): readonly ClientStartupFault[] {
+    return this.recoverableFaults
+  }
+
+  private recordRecoverable(entry: string, detail: string): void {
+    this.recoverableFaults.push({ entry, detail })
+    console.warn(`web boot: recoverable plugin ${entry} did not activate: ${detail}`)
+    this.page.setState(entry, 'failed')
+  }
+
   /** Mount through a dependency fiber so replacing uiRenderer remounts the application. */
   private async mountApp(ctx: Context): Promise<void> {
     const mounted = ctx.inject(['uiRenderer'], (scope) => {
@@ -121,13 +143,18 @@ export class AppWebEntry {
       this.page.setState(entry.options.name, STATE_LABELS[entry.fiber.state])
     })
 
-    const rows = this.manifest.plugins.map(row => row.id)
+    const rows = this.manifest.plugins
     this.page.setTotal(rows.length)
     await prefetching
-    await Promise.all(rows.map(async (name) => {
-      this.page.setState(name, 'loading')
-      const id = await loader.create({ name })
-      if (loader.resolve(id).fiber === undefined) this.page.setState(name, 'failed')
+    await Promise.all(rows.map(async (row) => {
+      this.page.setState(row.id, 'loading')
+      try {
+        const id = await loader.create({ name: row.id })
+        if (loader.resolve(id).fiber === undefined) this.page.setState(row.id, 'failed')
+      } catch (error) {
+        if (row.failurePolicy !== 'recoverable') throw error
+        this.recordRecoverable(row.id, error instanceof Error ? error.message : String(error))
+      }
     }))
 
     await loader.await()
@@ -137,19 +164,27 @@ export class AppWebEntry {
   /** Reject entries that failed import/apply or still wait on missing services. */
   private assertEntriesActive(ctx: Context): void {
     const failures: string[] = []
+    const recoverable = new Set(
+      this.manifest.plugins.filter(row => row.failurePolicy === 'recoverable').map(row => row.id),
+    )
     for (const entry of ctx.loader.entries()) {
       const name = entry.options.name
       if (entry.fiber === undefined) {
-        failures.push(`${name}: import failed (see console for the import error)`)
+        const detail = 'import failed (see console for the import error)'
+        if (recoverable.has(name)) this.recordRecoverable(name, detail)
+        else failures.push(`${name}: ${detail}`)
         continue
       }
       const state = STATE_LABELS[entry.fiber.state]
       if (state === 'active') continue
       if (state === 'pending') {
         const missing = Object.keys(entry.fiber.inject).filter(service => ctx.get(service) === undefined)
-        failures.push(`${name}: pending (waiting for service${missing.length === 1 ? '' : 's'}: ${missing.join(', ') || 'unknown'})`)
+        const detail = `pending (waiting for service${missing.length === 1 ? '' : 's'}: ${missing.join(', ') || 'unknown'})`
+        if (recoverable.has(name)) this.recordRecoverable(name, detail)
+        else failures.push(`${name}: ${detail}`)
       } else {
-        failures.push(`${name}: ${state}`)
+        if (recoverable.has(name)) this.recordRecoverable(name, state)
+        else failures.push(`${name}: ${state}`)
       }
     }
     if (failures.length > 0) {

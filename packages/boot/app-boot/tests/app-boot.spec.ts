@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import {
-  addHarnessSourceSection, assertEntriesActivated, assertEntriesLoaded, boot,
+  addHarnessSourceSection, assertEntriesActivated, assertEntriesLoaded, boot, bootPatchLayers,
   FAIL_LOUD_RELEASE_TIMEOUT_MS, HARNESS_SOURCE_SECTION,
   installFailLoud, loadEnv, loadLayeredEnv, loadOverlayPatches, resolveConfigPath, type FailLoudProcess,
 } from '../src/index.ts'
@@ -546,6 +546,131 @@ describe('loadOverlayPatches', () => {
 })
 
 describe('boot', () => {
+  it('rolls back a recoverable bundle layer and keeps later required layers active', async () => {
+    const dir = tmp()
+    const events = `__DSH_RECOVERABLE_BOOT_${Date.now().toString(16)}`
+    ;(globalThis as unknown as Record<string, string[]>)[events] = []
+    writeFileSync(join(dir, 'base.mjs'), [
+      `const events = globalThis[${JSON.stringify(events)}]`,
+      'export function apply(ctx) {',
+      '  events.push("base:apply")',
+      '  ctx.effect(() => () => events.push("base:dispose"))',
+      '  ctx.provide("baseReady", true)',
+      '}',
+      '',
+    ].join('\n'))
+    writeFileSync(join(dir, 'broken.mjs'), [
+      `const events = globalThis[${JSON.stringify(events)}]`,
+      'export function apply(ctx) {',
+      '  events.push("broken:apply")',
+      '  ctx.effect(() => () => events.push("broken:dispose"))',
+      '  throw new Error("incompatible bundle")',
+      '}',
+      '',
+    ].join('\n'))
+    writeFileSync(join(dir, 'after.mjs'), [
+      'export const inject = ["baseReady"]',
+      'export function apply(ctx) { ctx.provide("afterReady", true) }',
+      '',
+    ].join('\n'))
+    writeFileSync(join(dir, 'cordis.yml'), '[]\n')
+
+    const booted = await bootPatchLayers(NAME, join(dir, 'cordis.yml'), [
+      {
+        label: 'base-bundle',
+        failurePolicy: 'required',
+        patches: [{ insert: [{ id: 'base', name: './base.mjs' }] }],
+      },
+      {
+        label: 'third-party-bundle',
+        failurePolicy: 'recoverable',
+        patches: [{ insert: [{ id: 'broken', name: './broken.mjs' }] }],
+      },
+      {
+        label: 'later-required-bundle',
+        failurePolicy: 'required',
+        patches: [{ insert: [{ id: 'after', name: './after.mjs' }] }],
+      },
+    ])
+    try {
+      expect(booted.ctx.get('baseReady')).toBe(true)
+      expect(booted.ctx.get('afterReady')).toBe(true)
+      expect([...booted.ctx.loader.entries()].map(entry => entry.options.name)).not.toContain('./broken.mjs')
+      expect(booted.faults).toEqual([expect.objectContaining({
+        bundle: 'third-party-bundle',
+        phase: 'layer',
+        detail: expect.stringContaining('incompatible bundle'),
+      })])
+      expect(booted.acceptedPatches).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          insert: [expect.objectContaining({
+            id: 'after',
+            dshStartup: { bundle: 'later-required-bundle', failurePolicy: 'required' },
+          })],
+        }),
+      ]))
+      expect((globalThis as unknown as Record<string, string[]>)[events]).toEqual([
+        'base:apply', 'broken:apply', 'broken:dispose',
+      ])
+    } finally {
+      await booted.ctx.fiber.dispose()
+      Reflect.deleteProperty(globalThis, events)
+    }
+  })
+
+  it('reports a recoverable row that remains pending without rejecting startup', async () => {
+    const dir = tmp()
+    writeFileSync(join(dir, 'pending.mjs'), 'export const inject = ["missingService"]\nexport function apply() {}\n')
+    writeFileSync(join(dir, 'cordis.yml'), '[]\n')
+
+    const booted = await bootPatchLayers(NAME, join(dir, 'cordis.yml'), [{
+      label: 'optional-provider',
+      failurePolicy: 'recoverable',
+      patches: [{ insert: [{ id: 'pending', name: './pending.mjs' }] }],
+    }])
+    try {
+      expect(booted.faults).toEqual([{
+        bundle: 'optional-provider',
+        phase: 'entry',
+        entry: './pending.mjs',
+        detail: 'pending (waiting for service: missingService)',
+      }])
+    } finally {
+      await booted.ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps required bundle rejection fatal and disposes the preceding tree', async () => {
+    const dir = tmp()
+    const events = `__DSH_REQUIRED_BOOT_${Date.now().toString(16)}`
+    ;(globalThis as unknown as Record<string, string[]>)[events] = []
+    writeFileSync(join(dir, 'base.mjs'), [
+      `const events = globalThis[${JSON.stringify(events)}]`,
+      'export function apply(ctx) {',
+      '  events.push("base:apply")',
+      '  ctx.effect(() => () => events.push("base:dispose"))',
+      '}',
+      '',
+    ].join('\n'))
+    writeFileSync(join(dir, 'broken.mjs'), 'export function apply() { throw new Error("required bundle failed") }\n')
+    writeFileSync(join(dir, 'cordis.yml'), '[]\n')
+
+    await expect(bootPatchLayers(NAME, join(dir, 'cordis.yml'), [
+      {
+        label: 'base-bundle',
+        failurePolicy: 'required',
+        patches: [{ insert: [{ id: 'base', name: './base.mjs' }] }],
+      },
+      {
+        label: 'required-extension',
+        failurePolicy: 'required',
+        patches: [{ insert: [{ id: 'broken', name: './broken.mjs' }] }],
+      },
+    ])).rejects.toThrow('required bundle failed')
+    expect((globalThis as unknown as Record<string, string[]>)[events]).toEqual(['base:apply', 'base:dispose'])
+    Reflect.deleteProperty(globalThis, events)
+  })
+
   it('boots a leaf config through the real Loader and settles the tree', async () => {
     const dir = tmp()
     writeFileSync(join(dir, 'noop.mjs'), 'export const name = "noop"\nexport function apply() {}\n')

@@ -126,9 +126,15 @@ describe('loadProfile', () => {
     const home = tmp()
     const dir = resolveProfileDir('demo', home)
     initProfile(dir, ['bundle-a', 'bundle-b'])
+    const manifest = readProfileManifest('t', dir)
+    writeProfileManifest(dir, {
+      ...manifest,
+      dsh: { ...manifest.dsh, profile: { ...manifest.dsh?.profile, recoverableBundles: ['bundle-b'] } },
+    })
     writeFileSync(join(dir, PROFILE_PATCH_FILENAME), '- id: a\n  config:\n    v: 3\n')
     const profile = loadProfile('t', 'demo', anchor, home)
     expect(profile.layers.map(layer => layer.packageName)).toEqual(['bundle-a', 'bundle-b'])
+    expect(profile.layers.map(layer => layer.failurePolicy)).toEqual(['required', 'recoverable'])
     expect(profile.patches).toHaveLength(1)
     const entries = composeEntries([
       ...profile.layers.map(layer => layer.patches),
@@ -186,6 +192,24 @@ describe('loadProfile', () => {
     expect(readProfileManifest('t', custom).dsh?.profile?.bundles).toEqual([
       '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-headless', 'custom-bundle',
     ])
+
+    const policyHome = tmp()
+    const policyOwned = resolveProfileDir('headless', policyHome)
+    initProfile(policyOwned, [
+      '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-headless',
+    ])
+    const manifest = readProfileManifest('t', policyOwned)
+    writeProfileManifest(policyOwned, {
+      ...manifest,
+      dsh: {
+        ...manifest.dsh,
+        profile: { ...manifest.dsh?.profile, recoverableBundles: ['@deepseek-ai/dsh-web-app'] },
+      },
+    })
+    loadProfile('t', 'headless', anchor, policyHome)
+    expect(readProfileManifest('t', policyOwned).dsh?.profile?.bundles).toEqual([
+      '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-headless',
+    ])
   })
 
   it('fails loud when a listed bundle declares no dsh.bundle', () => {
@@ -194,6 +218,34 @@ describe('loadProfile', () => {
     const dir = resolveProfileDir('demo', home)
     initProfile(dir, ['not-a-bundle'])
     expect(() => loadProfile('t', 'demo', anchor, home)).toThrow('declares no dsh.bundle')
+  })
+
+  it('rejects a recoverable bundle name that is absent from the ordered bundle list', () => {
+    const anchor = stageInstallation({ listed: { patch: '[]\n' } })
+    const home = tmp()
+    const dir = resolveProfileDir('demo', home)
+    initProfile(dir, ['listed'])
+    const manifest = readProfileManifest('t', dir)
+    writeProfileManifest(dir, {
+      ...manifest,
+      dsh: { ...manifest.dsh, profile: { bundles: ['listed'], recoverableBundles: ['missing'] } },
+    })
+    expect(() => loadProfile('t', 'demo', anchor, home)).toThrow('unlisted bundle "missing"')
+  })
+
+  it('defaults dependency-managed legacy bundles to recoverable while an explicit list overrides the default', () => {
+    const anchor = stageInstallation({ external: { patch: '[]\n' } })
+    const home = tmp()
+    const dir = resolveProfileDir('demo', home)
+    initProfile(dir, ['external'])
+    const manifest = readProfileManifest('t', dir)
+    writeProfileManifest(dir, { ...manifest, dependencies: { external: '1.0.0' } })
+    expect(loadProfile('t', 'demo', anchor, home).layers[0]?.failurePolicy).toBe('recoverable')
+    writeProfileManifest(dir, {
+      ...readProfileManifest('t', dir),
+      dsh: { ...manifest.dsh, profile: { bundles: ['external'], recoverableBundles: [] } },
+    })
+    expect(loadProfile('t', 'demo', anchor, home).layers[0]?.failurePolicy).toBe('required')
   })
 })
 

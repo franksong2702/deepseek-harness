@@ -20,6 +20,22 @@ import { createLaunchEnvironmentSnapshot, type LaunchEnvironmentSnapshot } from 
 import type {} from '@deepseek-ai/cordis-plugin-hmr'
 // Side-effect type import: resolves `ctx.get('systemPrompt')` to the service.
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import type { StartupFailurePolicy } from './profile.ts'
+
+/** Startup provenance attached to rows inserted by a profile bundle. */
+export interface EntryStartupPolicy {
+  /** Profile bundle that inserted the row. */
+  bundle: string
+  /** Failure handling selected by the profile owner. */
+  failurePolicy: StartupFailurePolicy
+}
+
+declare module '@deepseek-ai/cordis-plugin-loader' {
+  interface EntryOptions {
+    /** DSH profile-bundle startup provenance; absent rows remain required. */
+    dshStartup?: EntryStartupPolicy
+  }
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -47,6 +63,7 @@ export {
   type Profile,
   type ProfileLayer,
   type ProfileManifest,
+  type StartupFailurePolicy,
 } from './profile.ts'
 
 /**
@@ -677,6 +694,22 @@ function formatActivationError(error: unknown): string {
   return error instanceof Error ? error.stack ?? error.message : String(error)
 }
 
+/** One recoverable entry that remained inactive after Loader settlement. */
+export interface RecoverableActivationFault {
+  /** Bundle that inserted the inactive row. */
+  bundle: string
+  /** Plugin package name from the Loader row. */
+  entry: string
+  /** Activation failure or unresolved-service diagnostic. */
+  detail: string
+}
+
+/** Optional containment hook used only by profile-layer boot. */
+export interface ActivationAuditOptions {
+  /** Receives inactive rows whose profile-owned policy is recoverable. */
+  onRecoverableFault?: (fault: RecoverableActivationFault) => void
+}
+
 /**
  * Reject a settled Loader tree when an enabled entry failed or remains inactive.
  * Plugin failures include the original thrown stack; pending entries name their
@@ -685,14 +718,33 @@ function formatActivationError(error: unknown): string {
  * their private rejection reason.
  * @param ctx - the settled context whose Loader entries to audit.
  * @param binName - the diagnostic prefix on the thrown error.
+ * @param options - optional recoverable-fault sink for profile-layer boot.
  * @returns nothing when every enabled entry is active.
  * @throws after one process rejection checkpoint when an entry failed to
  * import, rejected during activation, or did not become active.
  */
-export async function assertEntriesActivated(ctx: Context, binName: string): Promise<void> {
-  assertEntriesLoaded(ctx, binName)
+export async function assertEntriesActivated(
+  ctx: Context,
+  binName: string,
+  options: ActivationAuditOptions = {},
+): Promise<void> {
+  if (options.onRecoverableFault === undefined) assertEntriesLoaded(ctx, binName)
+  const unloaded = options.onRecoverableFault === undefined
+    ? []
+    : [...ctx.loader.entries()].filter(entry => entry.fiber === undefined && !entry.disabled)
   const failures: string[] = []
   const rejectionReasons: unknown[] = []
+  const record = (entry: Entry, detail: string): void => {
+    const startup = entry.options.dshStartup
+    if (startup?.failurePolicy === 'recoverable' && options.onRecoverableFault !== undefined) {
+      options.onRecoverableFault({ bundle: startup.bundle, entry: entry.options.name, detail })
+      return
+    }
+    failures.push(`${entry.options.name}: ${detail}`)
+  }
+  for (const entry of unloaded) {
+    record(entry, 'import failed (see the loader error above)')
+  }
   for (const entry of ctx.loader.entries()) {
     const fiber = entry.fiber
     if (fiber === undefined || entry.disabled) continue
@@ -703,16 +755,16 @@ export async function assertEntriesActivated(ctx: Context, binName: string): Pro
         await fiber.await()
       } catch (error) {
         rejectionReasons.push(error)
-        failures.push(`${entry.options.name}: ${formatActivationError(error)}`)
+        record(entry, formatActivationError(error))
       }
       continue
     }
     if (state === FIBER_PENDING) {
       const missing = Object.keys(fiber.inject).filter(service => fiber.ctx.get(service) === undefined)
       const subject = missing.length === 1 ? 'service' : 'services'
-      failures.push(`${entry.options.name}: pending (waiting for ${subject}: ${missing.join(', ') || 'unknown'})`)
+      record(entry, `pending (waiting for ${subject}: ${missing.join(', ') || 'unknown'})`)
     } else {
-      failures.push(`${entry.options.name}: fiber state ${String(state)}`)
+      record(entry, `fiber state ${String(state)}`)
     }
   }
   if (failures.length > 0) {
@@ -722,6 +774,141 @@ export async function assertEntriesActivated(ctx: Context, binName: string): Pro
     const noun = failures.length === 1 ? 'entry' : 'entries'
     throw new Error(`${binName}: ${String(failures.length)} ${noun} did not activate\n${failures.join('\n')}`)
   }
+}
+
+/** One ordered profile patch layer applied during staged startup. */
+export interface BootPatchLayer {
+  /** Diagnostic and provenance name, normally the bundle package name. */
+  label: string
+  /** Parsed patch entries owned by this layer. */
+  patches: readonly PatchOptions[]
+  /** Whether rejection aborts startup or restores the preceding tree. */
+  failurePolicy: StartupFailurePolicy
+}
+
+/** A recoverable bundle failure contained during Host startup. */
+export interface RecoverableBundleFault {
+  /** Bundle package name. */
+  bundle: string
+  /** Whether the whole layer rejected or one accepted row remained inactive. */
+  phase: 'layer' | 'entry'
+  /** Failure detail suitable for diagnostics. */
+  detail: string
+  /** Plugin package name for entry-level faults. */
+  entry?: string
+}
+
+/** Result of profile-layer startup, including the layers safe to recompose. */
+export interface BootPatchLayersResult {
+  /** Settled root context. */
+  ctx: Context
+  /** Flattened patches from layers that committed transactionally. */
+  acceptedPatches: PatchOptions[]
+  /** Recoverable failures excluded from the required startup verdict. */
+  faults: RecoverableBundleFault[]
+}
+
+function annotateBundleRows(layer: BootPatchLayer): PatchOptions[] {
+  const patches = structuredClone(layer.patches) as PatchOptions[]
+  const annotate = (entries: EntryOptions[]): void => {
+    for (const entry of entries) {
+      entry.dshStartup = { bundle: layer.label, failurePolicy: layer.failurePolicy }
+      if (entry.group && Array.isArray(entry.config)) annotate(entry.config as EntryOptions[])
+    }
+  }
+  for (const patch of patches) {
+    if (patch.insert !== undefined) annotate(patch.insert)
+  }
+  return patches
+}
+
+async function bootTree(
+  binName: string,
+  absoluteConfigPath: string,
+  mount: (ctx: Context) => Promise<void>,
+  prepare?: (ctx: Context) => Promise<void> | void,
+  audit: (ctx: Context) => Promise<void> = ctx => assertEntriesActivated(ctx, binName),
+): Promise<Context> {
+  const ctx = new Context()
+  let stage = 'host preparation failed'
+  try {
+    ctx.baseUrl = pathToFileURL(dirname(absoluteConfigPath)).href + '/'
+    ctx.provide('dshHomePath', dshHomePath)
+    await ctx.plugin(Loader)
+    await prepare?.(ctx)
+    stage = 'plugin tree failed to load'
+    await mount(ctx)
+    // A one-shot surface can dispose the tree while startup is in flight.
+    // Loader disappears with it, so re-check after settlement instead of
+    // reading the service through a disposed context.
+    await ctx.get('loader')?.await()
+    if (ctx.get('loader') === undefined) return ctx
+    await audit(ctx)
+    return ctx
+  } catch (cause) {
+    // Root disposal contains observer cleanup failures and is single-shot, so
+    // it cannot replace the startup failure reported below.
+    await ctx.fiber.dispose()
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    let deepest: unknown = cause
+    while (deepest instanceof Error && deepest.cause !== undefined) deepest = deepest.cause
+    const stack = deepest instanceof Error && deepest !== cause ? `\n${deepest.stack ?? deepest.message}` : ''
+    throw new Error(`${binName}: ${stage}: ${detail}${stack}`, { cause })
+  }
+}
+
+/**
+ * Apply profile bundle layers one transaction at a time. Required rejection
+ * keeps the ordinary fail-loud startup behavior; recoverable rejection leaves
+ * the preceding Loader tree active and records a fault. Rows inserted by an
+ * accepted recoverable layer carry the same policy into the browser boot graph.
+ * @param binName - diagnostic prefix.
+ * @param absoluteConfigPath - absolute root Include path.
+ * @param layers - ordered profile bundle layers followed by required user/launcher layers.
+ * @param prepare - optional host setup before any config row mounts.
+ * @param bareModuleBaseUrl - optional installed-host base for bare package names.
+ * @returns the settled context, accepted patch list, and contained failures.
+ */
+export async function bootPatchLayers(
+  binName: string,
+  absoluteConfigPath: string,
+  layers: readonly BootPatchLayer[],
+  prepare?: (ctx: Context) => Promise<void> | void,
+  bareModuleBaseUrl?: string,
+): Promise<BootPatchLayersResult> {
+  const acceptedPatches: PatchOptions[] = []
+  const faults: RecoverableBundleFault[] = []
+  const ctx = await bootTree(binName, absoluteConfigPath, async (hostCtx) => {
+    const root = await mountRootInclude(hostCtx, absoluteConfigPath, [], bareModuleBaseUrl)
+    if (root === undefined) return
+    const { patches: _initialPatches, ...includeConfig } = root.options.config as Include.Config
+    for (const layer of layers) {
+      const candidateLayer = annotateBundleRows(layer)
+      const candidate = [...acceptedPatches, ...candidateLayer]
+      try {
+        await root.update({ config: { ...includeConfig, patches: structuredClone(candidate) } })
+      } catch (error) {
+        if (layer.failurePolicy === 'required') throw error
+        faults.push({
+          bundle: layer.label,
+          phase: 'layer',
+          detail: error instanceof Error ? error.message : String(error),
+        })
+        continue
+      }
+      acceptedPatches.push(...candidateLayer)
+    }
+  }, prepare, async (hostCtx) => {
+    await assertEntriesActivated(hostCtx, binName, {
+      onRecoverableFault: fault => faults.push({
+        bundle: fault.bundle,
+        phase: 'entry',
+        entry: fault.entry,
+        detail: fault.detail,
+      }),
+    })
+  })
+  return { ctx, acceptedPatches, faults }
 }
 
 /**
@@ -761,44 +948,12 @@ export async function boot(
   prepare?: (ctx: Context) => Promise<void> | void,
   bareModuleBaseUrl?: string,
 ): Promise<Context> {
-  const ctx = new Context()
-  // Two failure labels: `prepare` runs before any config-tree entry mounts,
-  // so its failure is host setup, not the plugin tree.
-  let stage = 'host preparation failed'
-  try {
-    ctx.baseUrl = pathToFileURL(dirname(absoluteConfigPath)).href + '/'
-    ctx.provide('dshHomePath', dshHomePath)
-    await ctx.plugin(Loader)
-    await prepare?.(ctx)
-    stage = 'plugin tree failed to load'
-    await mountRootInclude(ctx, absoluteConfigPath, patches, bareModuleBaseUrl)
-    // A surface can finish and dispose the whole tree while startup is still
-    // in flight, before the last entry settles. The Loader service goes with
-    // it, and the activation audit describes a live tree — reading `ctx.loader`
-    // past this point would throw a TypeError over an app that exited exactly
-    // as asked. Transactional group updates settle
-    // lifecycle inside the mount, so the teardown can land before it returns;
-    // re-check after every await.
-    await ctx.get('loader')?.await()
-    if (ctx.get('loader') === undefined) return ctx
-    await assertEntriesActivated(ctx, binName)
-    return ctx
-  } catch (cause) {
-    // Root-fiber disposal contains cleanup failures per observer (Cordis
-    // fiber.ts hardening) and a repeated call returns the settled single-shot
-    // result, so this await cannot reject and replace `cause`.
-    await ctx.fiber.dispose()
-    const detail = cause instanceof Error ? cause.message : String(cause)
-    // The transactional Loader wraps a failing entry apply in one message per
-    // tree layer; every layer's message is folded into `detail` above, and the
-    // deepest cause is the plugin's own thrown error, whose stack names the
-    // real failure site — append it so the startup diagnostic preserves the
-    // original activation error instead of only the wrap chain.
-    let deepest: unknown = cause
-    while (deepest instanceof Error && deepest.cause !== undefined) deepest = deepest.cause
-    const stack = deepest instanceof Error && deepest !== cause ? `\n${deepest.stack ?? deepest.message}` : ''
-    throw new Error(`${binName}: ${stage}: ${detail}${stack}`, { cause })
-  }
+  return bootTree(
+    binName,
+    absoluteConfigPath,
+    ctx => mountRootInclude(ctx, absoluteConfigPath, patches, bareModuleBaseUrl).then(() => undefined),
+    prepare,
+  )
 }
 
 /** Prompt-section name for the harness-source location line an app bin adds after boot. */

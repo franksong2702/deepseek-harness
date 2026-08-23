@@ -120,6 +120,7 @@ class ClientPackageCompositionError extends AggregateError {
 interface WebPluginRecord {
   entry: WebBootEntry
   meta: PkgMeta
+  failurePolicy?: 'recoverable'
 }
 
 /** Narrow an unknown parsed JSON value to the `dsh.client` declaration, throwing on malformed fields. */
@@ -164,7 +165,12 @@ function shortHash(input: string | Buffer): string {
 }
 
 /** Graph row for one bundle rev (url carries the rev as its cache-busting query). */
-function graphRow(id: string, rev: string, fields: WebBootRowFields): WebBootEntry {
+function graphRow(
+  id: string,
+  rev: string,
+  fields: WebBootRowFields,
+  failurePolicy?: 'recoverable',
+): WebBootEntry {
   return {
     id,
     url: `/plugins/${id}/client.js?rev=${rev}`,
@@ -172,6 +178,7 @@ function graphRow(id: string, rev: string, fields: WebBootRowFields): WebBootEnt
     ...(fields.inject !== undefined ? { inject: fields.inject } : {}),
     ...(fields.immediately ? { immediately: true } : {}),
     ...(fields.external.length > 0 ? { external: fields.external } : {}),
+    ...(failurePolicy === undefined ? {} : { failurePolicy }),
   }
 }
 
@@ -373,7 +380,7 @@ export class ClientModuleRegistry extends Service {
     if (record === undefined) return undefined
     const rev = shortHash(readFileSync(record.meta.clientPath))
     if (rev === record.entry.rev) return rev
-    record.entry = graphRow(id, rev, record.meta)
+    record.entry = graphRow(id, rev, record.meta, record.failurePolicy)
     this.composed = this.compose()
     for (const notify of this.rebuildListeners) {
       // Containment: rebuilt() runs inside the HMR watch callback — a
@@ -481,20 +488,36 @@ export class ClientModuleRegistry extends Service {
   /** Reconcile one entry name against the live loader entries. @returns whether the table changed. */
   private processOne(entryName: string): boolean {
     let qualifies = false
+    let allQualifyingRecoverable = true
     for (const entry of this.ctx.loader.entries()) {
       if (entry.options.name === entryName && entry.fiber !== undefined && !entry.disabled) {
         qualifies = true
-        break
+        const startup = (entry.options as { dshStartup?: { failurePolicy?: unknown } }).dshStartup
+        if (startup?.failurePolicy !== 'recoverable') allQualifyingRecoverable = false
       }
     }
     if (!qualifies) return this.table.delete(entryName)
-    if (this.table.has(entryName)) return false
+    const failurePolicy = allQualifyingRecoverable ? 'recoverable' as const : undefined
+    const current = this.table.get(entryName)
+    if (current !== undefined) {
+      if (current.failurePolicy === failurePolicy) return false
+      this.table.set(entryName, {
+        entry: graphRow(entryName, current.entry.rev, current.meta, failurePolicy),
+        meta: current.meta,
+        ...(failurePolicy === undefined ? {} : { failurePolicy }),
+      })
+      return true
+    }
     const meta = this.resolveMeta(entryName)
     if (meta === null) return false
     // The rev rides the row from here on: a fiber restart reuses the row (and
     // its rev) untouched; only rebuilt() re-reads the bundle.
     const rev = this.initialBundleRevision(entryName, meta.clientPath)
-    this.table.set(entryName, { entry: graphRow(entryName, rev, meta), meta })
+    this.table.set(entryName, {
+      entry: graphRow(entryName, rev, meta, failurePolicy),
+      meta,
+      ...(failurePolicy === undefined ? {} : { failurePolicy }),
+    })
     return true
   }
 

@@ -315,12 +315,16 @@ describe('boot manifest wire', () => {
       rev: 'graph',
       entries: [
         { id: 'a', url: '/plugins/a/client.js', rev: '1' },
-        { id: 'b', url: '/plugins/b/client.js', rev: '2', external: ['react'] },
+        { id: 'b', url: '/plugins/b/client.js', rev: '2', external: ['react'], failurePolicy: 'recoverable' },
       ],
     })
     expect(manifest.modules).toEqual([
       { id: 'a', url: '/plugins/a/client.js', rev: '1', external: [] },
       { id: 'b', url: '/plugins/b/client.js', rev: '2', external: ['react'] },
+    ])
+    expect(manifest.plugins).toEqual([
+      { id: 'a', inject: [], immediately: false },
+      { id: 'b', inject: [], immediately: false, failurePolicy: 'recoverable' },
     ])
   })
 
@@ -329,6 +333,13 @@ describe('boot manifest wire', () => {
       rev: 'graph',
       entries: [{ id: 'a', url: '/a', rev: '1', external: 'react' }],
     })).toThrow('client-modules: boot manifest entry "a" external must be a string array')
+  })
+
+  it('rejects an unknown failure policy', () => {
+    expect(() => parseBootManifest({
+      rev: 'graph',
+      entries: [{ id: 'a', url: '/a', rev: '1', failurePolicy: 'ignored' }],
+    })).toThrow('failurePolicy must be "recoverable"')
   })
 })
 

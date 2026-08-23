@@ -18,7 +18,7 @@ import { FiberState, type Context } from '@deepseek-ai/cordis'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import {
-  boot,
+  bootPatchLayers,
   composeEntries,
   healProfilesModuleFallback,
   installFailLoud,
@@ -116,16 +116,6 @@ interface ComposedProfile {
    * launcher's own row checks.
    */
   rows: ReadonlyMap<string, EntryOptions>
-}
-
-/** The full patch stack of one composed profile, in application order. */
-function allPatches(composed: ComposedProfile): PatchOptions[] {
-  return [
-    ...composed.bundlePatches,
-    ...composed.profile.patches,
-    ...composed.homePatches,
-    ...composed.overlays,
-  ]
 }
 
 /**
@@ -237,15 +227,27 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
   // objects in place. Reusing one parsed patch object across applications
   // would bake a user override into the bundle's in-memory insert row, so
   // removing the override could never revert the row to the bundle default.
+  let liveBundlePatches = composed.bundlePatches
   const composeLive = (): PatchOptions[] => structuredClone([
-    ...composed.bundlePatches,
+    ...liveBundlePatches,
     ...loadOptionalPatches(NAME, composed.profile.patchPath) ?? [],
     ...loadOptionalPatches(NAME, homePatchPath()) ?? [],
     ...composed.overlays,
   ])
   // Cloned for the same insert-aliasing reason as composeLive: the boot
   // application must not mutate the objects later reloads recompose from.
-  const ctx = await boot(NAME, rootConfig, structuredClone(allPatches(composed)), (hostCtx) => {
+  const booted = await bootPatchLayers(NAME, rootConfig, [
+    ...composed.profile.layers.map(layer => ({
+      label: layer.packageName,
+      patches: layer.patches,
+      failurePolicy: layer.failurePolicy,
+    })),
+    {
+      label: 'profile and launcher overlays',
+      patches: [...composed.profile.patches, ...composed.homePatches, ...composed.overlays],
+      failurePolicy: 'required' as const,
+    },
+  ], (hostCtx) => {
     app.current = hostCtx
     // Before any config-tree entry mounts, so plugins resolve all launch-time
     // environment values from the same immutable provenance snapshot.
@@ -257,6 +259,16 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
       exit: code => void shutdown.shutdown(code),
     })
   })
+  const ctx = booted.ctx
+  const requiredOverlayPatchCount = composed.profile.patches.length
+    + composed.homePatches.length
+    + composed.overlays.length
+  const acceptedBundlePatchCount = booted.acceptedPatches.length - requiredOverlayPatchCount
+  liveBundlePatches = booted.acceptedPatches.slice(0, acceptedBundlePatchCount)
+  for (const fault of booted.faults) {
+    const entry = fault.entry === undefined ? '' : ` (${fault.entry})`
+    process.stderr.write(`${NAME}: recoverable bundle ${fault.bundle}${entry} did not start: ${fault.detail}\n`)
+  }
   app.current = ctx
   // A surface can dispose the whole tree while boot or this post-boot watcher
   // setup is still in flight — a signal, or a fast one-shot's appExit. Loader

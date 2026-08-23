@@ -61,6 +61,8 @@ export interface WebBootEntry {
   immediately?: boolean
   /** Non-baseline module specifiers this row requests; omitted when it requests none. */
   external?: string[]
+  /** Profile-owned containment policy; absence means required. */
+  failurePolicy?: 'recoverable'
 }
 
 /** The composed client entry graph the host injects as `window.__DSH_BOOT__`. */
@@ -95,6 +97,8 @@ export interface BootPluginRow {
   inject: string[]
   /** Stage-one prefetch tier (false when the wire omits it). */
   immediately: boolean
+  /** Profile-owned containment policy; absence means required. */
+  failurePolicy?: 'recoverable'
 }
 
 /** The parsed boot manifest: one wire, two consumer views. */
@@ -172,6 +176,9 @@ export function parseBootManifest(wire: unknown): BootManifest {
     if (row.immediately !== undefined && typeof row.immediately !== 'boolean') {
       throw new Error(`client-modules: boot manifest entry ${where} immediately must be a boolean`)
     }
+    if (row.failurePolicy !== undefined && row.failurePolicy !== 'recoverable') {
+      throw new Error(`client-modules: boot manifest entry ${where} failurePolicy must be "recoverable"`)
+    }
     modules.push({
       id: row.id,
       url: row.url,
@@ -182,6 +189,7 @@ export function parseBootManifest(wire: unknown): BootManifest {
       id: row.id,
       inject: inject === undefined ? [] : [...inject],
       immediately: row.immediately === true,
+      ...(row.failurePolicy === 'recoverable' ? { failurePolicy: 'recoverable' as const } : {}),
     })
   }
   return { rev: graph.rev, modules, plugins }

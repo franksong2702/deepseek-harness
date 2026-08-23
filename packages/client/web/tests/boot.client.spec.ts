@@ -80,6 +80,98 @@ describe('bootstrap failure rendering', () => {
 })
 
 describe('plugin activation', () => {
+  it('contains a recoverable plugin failure and still mounts the application shell', async () => {
+    const container = document.createElement('div')
+    document.body.append(container)
+    const target = installFacade()
+    win.__DSH_BOOT__ = {
+      rev: 'graph',
+      entries: [
+        { id: 'broken', url: '/broken.js', rev: '1', failurePolicy: 'recoverable' },
+        { id: 'renderer', url: '/renderer.js', rev: '1' },
+      ],
+    }
+    const registrations = new Map<string, ClientBundleRegistration>([
+      ['/broken.js', {
+        id: 'broken',
+        factory: () => ({ apply: () => { throw new Error('client API changed') } }),
+      }],
+      ['/renderer.js', {
+        id: 'renderer',
+        factory: () => ({
+          apply: (ctx: Context) => {
+            ctx.reflect.provide('uiRenderer', {
+              mount: (element: HTMLElement) => {
+                element.textContent = 'mounted despite recoverable failure'
+                return () => {}
+              },
+            })
+          },
+        }),
+      }],
+    ])
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const entry = new AppWebEntry(container, {
+      loadBundle: async (url) => {
+        const registration = registrations.get(url)
+        if (registration === undefined) throw new Error(`missing fixture registration ${url}`)
+        target.load(registration)
+      },
+    })
+
+    await entry.run()
+
+    expect(container.textContent).toBe('mounted despite recoverable failure')
+    expect(entry.faults()).toEqual([expect.objectContaining({
+      entry: 'broken',
+      detail: expect.stringContaining('client API changed'),
+    })])
+    expect(warning).toHaveBeenCalledOnce()
+    await entry.dispose()
+  })
+
+  it('keeps an unmarked client plugin failure fatal', async () => {
+    const container = document.createElement('div')
+    document.body.append(container)
+    const target = installFacade()
+    win.__DSH_BOOT__ = {
+      rev: 'graph',
+      entries: [
+        { id: 'broken', url: '/broken.js', rev: '1' },
+        { id: 'renderer', url: '/renderer.js', rev: '1' },
+      ],
+    }
+    const registrations = new Map<string, ClientBundleRegistration>([
+      ['/broken.js', {
+        id: 'broken',
+        factory: () => ({ apply: () => { throw new Error('required client failure') } }),
+      }],
+      ['/renderer.js', {
+        id: 'renderer',
+        factory: () => ({
+          apply: (ctx: Context) => {
+            ctx.reflect.provide('uiRenderer', { mount: () => { throw new Error('renderer must not mount') } })
+          },
+        }),
+      }],
+    ])
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const entry = new AppWebEntry(container, {
+      loadBundle: async (url) => {
+        const registration = registrations.get(url)
+        if (registration === undefined) throw new Error(`missing fixture registration ${url}`)
+        target.load(registration)
+      },
+    })
+
+    await entry.run()
+
+    expect(container.textContent).toContain('required client failure')
+    expect(entry.faults()).toEqual([])
+    expect(error).toHaveBeenCalledOnce()
+    await entry.dispose()
+  })
+
   it('allows a modules-dependent row to be created before the modules row', async () => {
     const events: string[] = []
     const container = document.createElement('div')

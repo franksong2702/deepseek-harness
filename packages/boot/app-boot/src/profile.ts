@@ -48,7 +48,12 @@ export interface DshBundleManifest {
 export interface DshProfileManifest {
   /** Ordered bundle layer list (package names). */
   bundles?: string[]
+  /** Bundle names whose startup failure rolls back only that layer. */
+  recoverableBundles?: string[]
 }
+
+/** Startup behavior owned by the profile for one bundle layer. */
+export type StartupFailurePolicy = 'required' | 'recoverable'
 
 /**
  * The profile-launcher slice of the `dsh`-owned package.json section. A
@@ -79,6 +84,8 @@ export interface ProfileLayer {
   patchPath: string
   /** The parsed patch list. */
   patches: PatchOptions[]
+  /** Whether a rejected layer aborts startup or rolls back in isolation. */
+  failurePolicy: StartupFailurePolicy
 }
 
 /** A loaded profile: resolved bundle layers plus the user's own patch layer. */
@@ -298,8 +305,9 @@ function normalizeShippedProfile(name: string, dir: string, manifest: ProfileMan
   const installationOwned = INSTALLATION_OWNED_PROFILE_TUPLES[name]
   const current = PROFILE_TEMPLATES[name]
   const bundles = manifest.dsh?.profile?.bundles
+  const recoverable = manifest.dsh?.profile?.recoverableBundles ?? []
   if (installationOwned === undefined || current === undefined || bundles === undefined
-    || !sameBundles(bundles, installationOwned)) return manifest
+    || recoverable.length > 0 || !sameBundles(bundles, installationOwned)) return manifest
   const normalized: ProfileManifest = {
     ...manifest,
     dsh: {
@@ -385,6 +393,14 @@ export function loadProfile(
   const manifest = normalizeShippedProfile(name, dir, readProfileManifest(binName, dir))
   // A hand-written profile manifest may omit the dsh section entirely.
   const bundles = manifest.dsh?.profile?.bundles ?? []
+  const recoverableBundles = manifest.dsh?.profile?.recoverableBundles
+    ?? bundles.filter(packageName => manifest.dependencies?.[packageName] !== undefined)
+  const unknownRecoverable = recoverableBundles.filter(packageName => !bundles.includes(packageName))
+  if (unknownRecoverable.length > 0) {
+    throw new Error(
+      `${binName}: profile recoverableBundles names unlisted bundle ${JSON.stringify(unknownRecoverable[0])}`,
+    )
+  }
   const layers = bundles.map((packageName): ProfileLayer => {
     const packageDir = resolveBundleDir(binName, packageName, installAnchor, dir)
     const bundleManifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as ProfileManifest
@@ -393,7 +409,13 @@ export function loadProfile(
       throw new Error(`${binName}: profile bundle ${JSON.stringify(packageName)} declares no dsh.bundle in its package.json`)
     }
     const patchPath = join(packageDir, declared)
-    return { packageName, packageDir, patchPath, patches: loadOverlayPatches(binName, patchPath) }
+    return {
+      packageName,
+      packageDir,
+      patchPath,
+      patches: loadOverlayPatches(binName, patchPath),
+      failurePolicy: recoverableBundles.includes(packageName) ? 'recoverable' : 'required',
+    }
   })
   const patchPath = join(dir, PROFILE_PATCH_FILENAME)
   const patches = options.userLayer !== false && existsSync(patchPath)
