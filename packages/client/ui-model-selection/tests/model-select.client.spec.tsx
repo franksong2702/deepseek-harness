@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-runtime/client'
@@ -45,7 +45,10 @@ function state(overrides: Partial<ModelDirectoryState> = {}): ModelDirectoryStat
   }
 }
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+})
 
 describe('ModelSelect reasoning effort', () => {
   it('renders adapter metadata and submits the effort as part of the session selection', async () => {
@@ -67,7 +70,8 @@ describe('ModelSelect reasoning effort', () => {
       name: '选择模型，当前 DeepSeek-V4-Flash，推理等级 High',
     })
     fireEvent.click(trigger)
-    fireEvent.click(screen.getByRole('menuitem', { name: /推理等级/ }))
+    const effortCell = screen.getByRole('menuitem', { name: /推理等级/ })
+    fireEvent.mouseEnter(effortCell.parentElement as HTMLElement)
     expect(screen.getAllByRole('menuitemradio').map(item => item.textContent))
       .toEqual(['Off', 'High', 'MaxLargest budget'])
 
@@ -80,6 +84,117 @@ describe('ModelSelect reasoning effort', () => {
       })
       expect(trigger.getAttribute('aria-label')).toBe('选择模型，当前 DeepSeek-V4-Flash，推理等级 Max')
     })
+  })
+
+  it('keeps the root menu open after a model pick so a hovered effort list can finish the selection', async () => {
+    const groups = [{
+      id: 'deepseek-official',
+      name: 'DeepSeek',
+      models: [
+        { id: 'deepseek-v4-flash', name: 'DeepSeek-V4-Flash', reasoning },
+        { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', reasoning },
+      ],
+    }]
+    const directory = createSnapshotStore<ModelDirectoryState>(state({ groups }))
+    const select = vi.fn(async (selection: ModelSelection) => {
+      directory.set(state({ groups, current: selection }))
+      return true
+    })
+    render(<ModelSelect
+      locked={false}
+      available
+      directory={directory}
+      load={vi.fn()}
+      select={select}
+      t={t}
+    />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型，当前 DeepSeek-V4-Flash/ }))
+    const modelCell = screen.getByRole('menuitem', { name: /模型/ })
+    fireEvent.mouseEnter(modelCell.parentElement as HTMLElement)
+    expect(screen.getByRole('menu', { name: '模型' })).toBeTruthy()
+    fireEvent.mouseLeave(modelCell.parentElement as HTMLElement)
+    fireEvent.focus(modelCell)
+    const modelMenu = screen.getByRole('menu', { name: '模型' })
+    fireEvent.click(within(modelMenu).getByRole('menuitemradio', { name: 'DeepSeek-V4-Pro' }))
+
+    await waitFor(() => {
+      expect(select).toHaveBeenNthCalledWith(1, {
+        provider: 'deepseek-official',
+        model: 'deepseek-v4-pro',
+      })
+      expect(screen.getByRole('menu', { name: '模型与推理等级' })).toBeTruthy()
+    })
+
+    const effortCell = screen.getByRole('menuitem', { name: /推理等级/ })
+    fireEvent.mouseEnter(effortCell.parentElement as HTMLElement)
+    const effortMenu = screen.getByRole('menu', { name: '推理等级' })
+    fireEvent.click(within(effortMenu).getByRole('menuitemradio', { name: /Max/ }))
+
+    await waitFor(() => {
+      expect(select).toHaveBeenNthCalledWith(2, {
+        provider: 'deepseek-official',
+        model: 'deepseek-v4-pro',
+        reasoningEffort: 'max',
+      })
+      expect(screen.queryByRole('menu', { name: '模型与推理等级' })).toBeNull()
+    })
+  })
+
+  it('grants slow pointer travel without leaving an abandoned side list open', () => {
+    vi.useFakeTimers()
+    render(<ModelSelect
+      locked={false}
+      available
+      directory={createSnapshotStore(state())}
+      load={vi.fn()}
+      select={vi.fn().mockResolvedValue(true)}
+      t={t}
+    />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型，当前/ }))
+    const modelCellWrap = screen.getByRole('menuitem', { name: /模型/ }).parentElement as HTMLElement
+    fireEvent.mouseEnter(modelCellWrap)
+    expect(screen.getByRole('menu', { name: '模型' })).toBeTruthy()
+
+    fireEvent.mouseLeave(modelCellWrap)
+    act(() => { vi.advanceTimersByTime(399) })
+    expect(screen.getByRole('menu', { name: '模型' })).toBeTruthy()
+    act(() => { vi.advanceTimersByTime(1) })
+    expect(screen.queryByRole('menu', { name: '模型' })).toBeNull()
+
+    fireEvent.mouseEnter(modelCellWrap)
+    fireEvent.mouseLeave(modelCellWrap)
+    act(() => { vi.advanceTimersByTime(200) })
+    const modelMenu = screen.getByRole('menu', { name: '模型' })
+    fireEvent.mouseEnter(modelMenu)
+    act(() => { vi.advanceTimersByTime(1_000) })
+
+    expect(screen.getByRole('menu', { name: '模型' })).toBeTruthy()
+  })
+
+  it('backs out of a focused side list before closing the root menu', () => {
+    render(<ModelSelect
+      locked={false}
+      available
+      directory={createSnapshotStore(state())}
+      load={vi.fn()}
+      select={vi.fn().mockResolvedValue(true)}
+      t={t}
+    />)
+
+    fireEvent.click(screen.getByRole('button', { name: /选择模型，当前/ }))
+    const modelCell = screen.getByRole('menuitem', { name: /模型/ })
+    fireEvent.focus(modelCell)
+    const modelMenu = screen.getByRole('menu', { name: '模型' })
+    fireEvent.focus(within(modelMenu).getByRole('menuitemradio', { name: 'DeepSeek-V4-Flash' }))
+    fireEvent.keyDown(modelMenu, { key: 'Escape' })
+
+    expect(document.activeElement).toBe(modelCell)
+    expect(screen.queryByRole('menu', { name: '模型' })).toBeNull()
+    const rootMenu = screen.getByRole('menu', { name: '模型与推理等级' })
+    fireEvent.keyDown(rootMenu, { key: 'Escape' })
+    expect(screen.queryByRole('menu', { name: '模型与推理等级' })).toBeNull()
   })
 
   it('offers provider default only when the adapter does not configure a model default', () => {

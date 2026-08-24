@@ -126,6 +126,11 @@ describe('web e2e: the composer model switch is the default for later sessions',
     // ...while the one holding a logged route keeps deriving from its log.
     expect(await currentOf(loggedId)).toEqual({ provider: START_ROUTE, model: START_MODEL })
     expect(tripwire.pageErrors).toEqual([])
+
+    // A model pick keeps the root menu available for a following effort pick.
+    // Close that deliberate persistent state so the next scenario starts from
+    // the same trigger state it would get after a user dismisses the menu.
+    await trigger.click()
   }, 60_000)
 
   it('goes inert when the route the default names stops being served', async () => {
@@ -159,8 +164,8 @@ describe('web e2e: the composer model switch is the default for later sessions',
     const seat = page.getByRole('button', { name: /^选择模型/ })
     expect(await seat.isEnabled()).toBe(true)
     await seat.click()
-    await page.getByRole('menuitem', { name: /模型/ }).click()
-    await page.getByRole('menuitemradio').first().click()
+    await page.getByRole('menuitem', { name: /模型/ }).hover()
+    await page.getByRole('menu', { name: '模型' }).getByRole('menuitemradio').first().click()
     await expect.poll(async () => box.isEnabled(), { timeout: 15_000 }).toBe(true)
     expect(tripwire.pageErrors).toEqual([])
   }, 60_000)
