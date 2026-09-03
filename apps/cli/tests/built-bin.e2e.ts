@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -865,6 +865,46 @@ describe.skipIf(!existsSync(dshBin))('dsh BUILT bin (node lib/bin.js, no tsx)', 
     } finally {
       rmSync(home, { recursive: true, force: true })
       rmSync(checkout, { recursive: true, force: true })
+    }
+  }, SPAWN_TIMEOUT_MS * 2 + 30_000)
+
+  it('makes installation peers available to a plugin command before the first profile launch', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-plugin-cold-exec-'))
+    const fixture = mkdtempSync(join(tmpdir(), 'dsh-plugin-cold-exec-fixture-'))
+    try {
+      writeFileSync(join(fixture, 'package.json'), JSON.stringify({
+        name: 'cold-exec-fixture',
+        version: '1.0.0',
+        bin: { 'cold-exec-fixture': './bin.mjs' },
+        peerDependencies: { '@deepseek-ai/schemastery': '^3.18.2' },
+      }))
+      const bin = join(fixture, 'bin.mjs')
+      writeFileSync(bin, [
+        '#!/usr/bin/env node',
+        "import '@deepseek-ai/schemastery'",
+        "process.stdout.write('installation peer available\\n')",
+        '',
+      ].join('\n'))
+      chmodSync(bin, 0o755)
+
+      const added = await runBuiltBin(
+        ['plugin', '--profile', 'cold-exec', 'add', `file:${fixture}`],
+        { DSH_HOME: home },
+      )
+      expect(added.code).toBe(0)
+
+      const executed = await runBuiltBin(
+        ['plugin', '--profile', 'cold-exec', 'exec', 'cold-exec-fixture'],
+        { DSH_HOME: home },
+      )
+      expect(executed).toEqual({
+        code: 0,
+        stderr: '',
+        stdout: 'installation peer available',
+      })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+      rmSync(fixture, { recursive: true, force: true })
     }
   }, SPAWN_TIMEOUT_MS * 2 + 30_000)
 
